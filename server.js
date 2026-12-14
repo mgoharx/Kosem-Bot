@@ -301,69 +301,103 @@ app.get('/code', async (req, res) => {
     if (!phoneNumber) return res.status(400).json({ error: 'Number is required' });
     phoneNumber = phoneNumber.replace(/[^0-9]/g, '');
 
-    const tempSessionName = `kosem_${Date.now()}`;
+    if (phoneNumber.startsWith('0') || phoneNumber.length < 10) {
+        return res.status(400).json({ error: 'Enter full number with country code (e.g. 923001234567)' });
+    }
+
+    const tempSessionName = `kosem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const sessionPath = path.join(__dirname, tempSessionName);
+    let pairingRequested = false;
+    let isPaired = false;
+
+    // Auto-cleanup dangling sockets after 2 mins so WhatsApp never blocks push notifications
+    const cleanupTimer = setTimeout(() => {
+        if (!isPaired) {
+            try { fs.rmSync(sessionPath, { recursive: true, force: true }); } catch (e) {}
+        }
+    }, 120000);
 
     async function startKosem() {
         const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
-        const { version } = await fetchLatestBaileysVersion();
+        let version;
+        try {
+            const latest = await fetchLatestBaileysVersion();
+            version = latest.version;
+        } catch (e) {
+            version = [2, 3000, 1025190524];
+        }
 
         const sock = makeWASocket({
-            version, 
-            auth: state, 
-            logger: pino({ level: 'silent' }), 
+            version,
+            auth: state,
+            logger: pino({ level: 'silent' }),
             printQRInTerminal: false,
-            browser: ['Ubuntu', 'Chrome', '20.0.04'], 
-            syncFullHistory: false, 
-            markOnlineOnConnect: false
+            browser: Browsers.ubuntu('Chrome'),
+            syncFullHistory: false,
+            markOnlineOnConnect: false,
+            connectTimeoutMs: 60000,
+            keepAliveIntervalMs: 15000
         });
 
         sock.ev.on('creds.update', saveCreds);
 
-        if (!sock.authState.creds.registered && !res.headersSent) {
-            setTimeout(async () => {
-                try {
-                    let code = await sock.requestPairingCode(phoneNumber);
-                    code = code?.match(/.{1,4}/g)?.join('-') || code;
-                    res.json({ code });
-                } catch (err) {
-                    res.json({ error: 'Failed to generate code.' });
-                }
-            }, 3000); 
-        }
+        const requestCodeWhenReady = async () => {
+            if (pairingRequested || sock.authState.creds.registered || res.headersSent) return;
+            pairingRequested = true;
+            await new Promise(r => setTimeout(r, 1500));
+            try {
+                let code = await sock.requestPairingCode(phoneNumber);
+                code = code?.match(/.{1,4}/g)?.join('-') || code;
+                if (!res.headersSent) res.json({ code });
+            } catch (err) {
+                pairingRequested = false;
+                if (!res.headersSent) res.json({ error: 'Failed to send pairing notification. Try again.' });
+            }
+        };
 
         sock.ev.on('connection.update', async (update) => {
-            const { connection, lastDisconnect } = update;
+            const { connection, lastDisconnect, qr } = update;
+
+            // Trigger pairing request only after WebSocket handshake / QR init is active
+            if ((connection === 'connecting' || qr) && !pairingRequested) {
+                requestCodeWhenReady();
+            }
 
             if (connection === 'open') {
+                isPaired = true;
+                clearTimeout(cleanupTimer);
                 try {
+                    await new Promise(r => setTimeout(r, 1500));
                     const credsData = fs.readFileSync(path.join(sessionPath, 'creds.json'));
                     const compressed = zlib.gzipSync(credsData);
                     const base64Session = compressed.toString('base64');
                     const finalSessionId = `Kosem!${base64Session}`;
-                    
+
                     const myCleanNumber = sock.user.id.split(':')[0] + '@s.whatsapp.net';
                     await sock.sendMessage(myCleanNumber, { text: finalSessionId });
 
                     setTimeout(() => {
-                        try { sock.ws.close(); } catch(e){}
-                        try { fs.rmSync(sessionPath, { recursive: true, force: true }); } catch(e){}
+                        try { sock.ws.close(); } catch (e) {}
+                        try { fs.rmSync(sessionPath, { recursive: true, force: true }); } catch (e) {}
                     }, 5000);
                 } catch (e) { console.error(e); }
             } else if (connection === 'close') {
                 const reason = lastDisconnect?.error?.output?.statusCode;
                 if (reason === DisconnectReason.restartRequired || reason === 515 || reason === 408 || reason === 503) {
-                    startKosem(); 
+                    startKosem();
                 } else {
+                    clearTimeout(cleanupTimer);
+                    if (!res.headersSent) res.json({ error: 'WhatsApp rejected connection. Try again.' });
                     setTimeout(() => {
-                        try { fs.rmSync(sessionPath, { recursive: true, force: true }); } catch(e){}
-                    }, 5000);
+                        try { fs.rmSync(sessionPath, { recursive: true, force: true }); } catch (e) {}
+                    }, 3000);
                 }
             }
         });
     }
 
     startKosem().catch(e => {
+        clearTimeout(cleanupTimer);
         if (!res.headersSent) res.status(500).json({ error: 'Server error' });
     });
 });
@@ -384,7 +418,7 @@ app.get('/api/qr', async (req, res) => {
             auth: state, 
             logger: pino({ level: 'silent' }), 
             printQRInTerminal: false,
-            browser: ['Ubuntu', 'Chrome', '20.0.04'], 
+            browser: Browsers.ubuntu('Chrome'), 
             syncFullHistory: false, 
             markOnlineOnConnect: false
         });
