@@ -50,11 +50,13 @@ const {
   default: makeWASocket,
   useMultiFileAuthState,
   DisconnectReason,
-  fetchLatestBaileysVersion
+  fetchLatestBaileysVersion,
+  downloadMediaMessage
 } = require('@whiskeysockets/baileys');
 const qrcode = require('qrcode-terminal');
 const config = require('./config');
 const handler = require('./handler');
+const { normalizeJidWithLid } = require('./utils/jidHelper');
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
