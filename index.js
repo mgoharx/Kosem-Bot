@@ -74,23 +74,52 @@ function cleanupPuppeteerCache() {
   } catch (err) {}
 }
 
-// Optimized in-memory store
+// Safe timestamp extractor (handles Long objects & seconds/ms)
+const getMsgTimestampMs = (msg) => {
+  let ts = msg?.messageTimestamp;
+  if (!ts) return Date.now();
+  if (typeof ts === 'object') ts = ts.low || ts.toNumber?.() || 0;
+  ts = Number(ts);
+  if (!ts || isNaN(ts)) return Date.now();
+  return ts > 10000000000 ? ts : ts * 1000;
+};
+
+// Unwrap nested WhatsApp containers
+const unwrapMessage = (message) => {
+  let m = message;
+  if (!m) return null;
+  if (m.ephemeralMessage) m = m.ephemeralMessage.message;
+  if (m.viewOnceMessage) m = m.viewOnceMessage.message;
+  if (m.viewOnceMessageV2) m = m.viewOnceMessageV2.message;
+  if (m.viewOnceMessageV2Extension) m = m.viewOnceMessageV2Extension.message;
+  if (m.documentWithCaptionMessage) m = m.documentWithCaptionMessage.message;
+  return m;
+};
+
+// Optimized in-memory store with Media Pre-Cache for Anti-Delete & Status
 const store = {
   messages: new Map(),
-  maxPerChat: 500, // Safe limit for anti-delete
+  mediaCache: new Map(),
+  maxPerChat: 500,
+  maxMediaItems: 60,
 
-  bind: (ev) => {
-    ev.on('messages.upsert', ({ messages, type }) => {
-      // 🚀 FAST BOOT FIX: Ignore old history sync messages completely!
-      if (type !== 'notify') return; 
+  bind: (ev, getSock) => {
+    ev.on('messages.upsert', async ({ messages, type }) => {
+      if (type !== 'notify' && type !== 'append') return;
 
       for (const msg of messages) {
-        if (!msg.key?.id) continue;
-        
-        // Extra protection: Ignore messages sent before bot started
-        if (msg.messageTimestamp && (msg.messageTimestamp * 1000) < BOT_START_TIME) continue;
+        if (!msg.key?.id || !msg.message) continue;
+
+        // Ignore revoke protocol frames from overwriting original stored msg
+        const inner = unwrapMessage(msg.message);
+        if (inner?.protocolMessage?.type === 0 || inner?.protocolMessage?.type === 'REVOKE') continue;
+
+        const msgTimeMs = getMsgTimestampMs(msg);
+        if (msgTimeMs < BOT_START_TIME - 10000) continue;
 
         const jid = msg.key.remoteJid;
+        if (!jid) continue;
+
         if (!store.messages.has(jid)) {
           store.messages.set(jid, new Map());
         }
@@ -100,11 +129,53 @@ const store = {
           const oldestKey = chatMsgs.keys().next().value;
           chatMsgs.delete(oldestKey);
         }
+
+        // Pre-cache decrypted media buffer for Status & Chat media (max 15MB)
+        const mediaObj =
+          inner?.imageMessage ||
+          inner?.videoMessage ||
+          inner?.ptvMessage ||
+          inner?.audioMessage ||
+          inner?.stickerMessage ||
+          inner?.documentMessage;
+
+        const fileLen = Number(mediaObj?.fileLength?.low || mediaObj?.fileLength || 0);
+        const isStatus = jid === 'status@broadcast';
+
+        if (mediaObj && (isStatus || fileLen <= 15 * 1024 * 1024)) {
+          setImmediate(async () => {
+            try {
+              const activeSock = typeof getSock === 'function' ? getSock() : null;
+              const buffer = await downloadMediaMessage(
+                msg,
+                'buffer',
+                {},
+                {
+                  logger: pino({ level: 'silent' }),
+                  reuploadRequest: activeSock?.updateMediaMessage
+                }
+              );
+              if (buffer && buffer.length > 0) {
+                store.mediaCache.set(msg.key.id, {
+                  buffer,
+                  time: Date.now()
+                });
+                if (store.mediaCache.size > store.maxMediaItems) {
+                  const oldestMedia = store.mediaCache.keys().next().value;
+                  store.mediaCache.delete(oldestMedia);
+                }
+              }
+            } catch (e) {}
+          });
+        }
       }
     });
   },
   loadMessage: async (jid, id) => {
     return store.messages.get(jid)?.get(id) || null;
+  },
+  getMediaBuffer: (id) => {
+    return store.mediaCache.get(id)?.buffer || null;
   }
 };
 
