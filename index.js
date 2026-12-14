@@ -96,26 +96,46 @@ const unwrapMessage = (message) => {
   return m;
 };
 
-// Optimized in-memory store with Media Pre-Cache for Anti-Delete & Status
+const getMsgTimestampMs = (msg) => {
+  let ts = msg?.messageTimestamp;
+  if (!ts) return Date.now();
+  if (typeof ts === 'object') ts = ts.low || ts.toNumber?.() || 0;
+  ts = Number(ts);
+  if (!ts || isNaN(ts)) return Date.now();
+  return ts > 10000000000 ? ts : ts * 1000;
+};
+
+const unwrapMessage = (message) => {
+  let m = message;
+  if (!m) return null;
+  if (m.ephemeralMessage) m = m.ephemeralMessage.message;
+  if (m.viewOnceMessage) m = m.viewOnceMessage.message;
+  if (m.viewOnceMessageV2) m = m.viewOnceMessageV2.message;
+  if (m.viewOnceMessageV2Extension) m = m.viewOnceMessageV2Extension.message;
+  if (m.documentWithCaptionMessage) m = m.documentWithCaptionMessage.message;
+  return m;
+};
+
+// Optimized in-memory store with Instant Media Promise Pre-Cache
 const store = {
   messages: new Map(),
   mediaCache: new Map(),
+  mediaPromises: new Map(),
   maxPerChat: 500,
-  maxMediaItems: 60,
+  maxMediaItems: 80,
 
   bind: (ev, getSock) => {
-    ev.on('messages.upsert', async ({ messages, type }) => {
+    ev.on('messages.upsert', ({ messages, type }) => {
       if (type !== 'notify' && type !== 'append') return;
 
       for (const msg of messages) {
         if (!msg.key?.id || !msg.message) continue;
 
-        // Ignore revoke protocol frames from overwriting original stored msg
         const inner = unwrapMessage(msg.message);
         if (inner?.protocolMessage?.type === 0 || inner?.protocolMessage?.type === 'REVOKE') continue;
 
         const msgTimeMs = getMsgTimestampMs(msg);
-        if (msgTimeMs < BOT_START_TIME - 10000) continue;
+        if (msgTimeMs < BOT_START_TIME - 15000) continue;
 
         const jid = msg.key.remoteJid;
         if (!jid) continue;
@@ -130,7 +150,7 @@ const store = {
           chatMsgs.delete(oldestKey);
         }
 
-        // Pre-cache decrypted media buffer for Status & Chat media (max 15MB)
+        // Start downloading Status/Chat media immediately so fast deletes are caught
         const mediaObj =
           inner?.imageMessage ||
           inner?.videoMessage ||
@@ -142,40 +162,56 @@ const store = {
         const fileLen = Number(mediaObj?.fileLength?.low || mediaObj?.fileLength || 0);
         const isStatus = jid === 'status@broadcast';
 
-        if (mediaObj && (isStatus || fileLen <= 15 * 1024 * 1024)) {
-          setImmediate(async () => {
-            try {
-              const activeSock = typeof getSock === 'function' ? getSock() : null;
-              const buffer = await downloadMediaMessage(
-                msg,
-                'buffer',
-                {},
-                {
-                  logger: pino({ level: 'silent' }),
-                  reuploadRequest: activeSock?.updateMediaMessage
-                }
-              );
+        if (mediaObj && (isStatus || fileLen <= 15 * 1024 * 1024) && !store.mediaPromises.has(msg.key.id)) {
+          const activeSock = typeof getSock === 'function' ? getSock() : null;
+          const dlPromise = downloadMediaMessage(
+            msg,
+            'buffer',
+            {},
+            {
+              logger: pino({ level: 'silent' }),
+              reuploadRequest: activeSock?.updateMediaMessage
+            }
+          )
+            .then((buffer) => {
               if (buffer && buffer.length > 0) {
-                store.mediaCache.set(msg.key.id, {
-                  buffer,
-                  time: Date.now()
-                });
+                store.mediaCache.set(msg.key.id, buffer);
                 if (store.mediaCache.size > store.maxMediaItems) {
                   const oldestMedia = store.mediaCache.keys().next().value;
                   store.mediaCache.delete(oldestMedia);
                 }
               }
-            } catch (e) {}
-          });
+              return buffer;
+            })
+            .catch(() => null)
+            .finally(() => {
+              store.mediaPromises.delete(msg.key.id);
+            });
+
+          store.mediaPromises.set(msg.key.id, dlPromise);
         }
       }
     });
   },
+
   loadMessage: async (jid, id) => {
-    return store.messages.get(jid)?.get(id) || null;
+    if (!id) return null;
+    if (jid && store.messages.get(jid)?.has(id)) {
+      return store.messages.get(jid).get(id);
+    }
+    // Global fallback scan by unique message ID (solves @lid vs @s.whatsapp.net mismatch)
+    for (const [, chatMsgs] of store.messages.entries()) {
+      if (chatMsgs.has(id)) {
+        return chatMsgs.get(id);
+      }
+    }
+    return null;
   },
-  getMediaBuffer: (id) => {
-    return store.mediaCache.get(id)?.buffer || null;
+
+  getMediaBuffer: async (id) => {
+    if (store.mediaCache.has(id)) return store.mediaCache.get(id);
+    if (store.mediaPromises.has(id)) return await store.mediaPromises.get(id);
+    return null;
   }
 };
 
@@ -230,10 +266,8 @@ async function startBot() {
   // 🔴 PERMANENT LAST SEEN FREEZE (Fixes Baileys v7 Always Online Bug)
   // ==========================================
   const originalSendPresence = sock.sendPresenceUpdate.bind(sock);
-  sock.sendPresenceUpdate = async (type, toJid) => {
-    // Block 'available', 'composing', 'recording' completely
+  sock.sendPresenceUpdate = async (type) => {
     if (type !== 'unavailable') return;
-    // Always send global 'unavailable' (without toJid) so Last Seen stays frozen
     return originalSendPresence('unavailable').catch(() => {});
   };
 
@@ -247,10 +281,7 @@ async function startBot() {
     }
   };
 
-  // Counteract Baileys 7.0.0-rc.9 creds.update presence leak (#2553)
-  sock.ev.on('creds.update', () => {
-    enforceOfflinePresence();
-  });
+  sock.ev.on('creds.update', enforceOfflinePresence);
 
   const offlineKeepAlive = setInterval(() => {
     if (sock.ws?.readyState === 1) {
@@ -386,27 +417,27 @@ async function startBot() {
   // ==========================================
   const handleAntiDeleteEvent = async (targetKey) => {
     try {
-      if (!targetKey?.id || !targetKey?.remoteJid) return;
+      if (!targetKey?.id) return;
       if (processedDeletes.has(targetKey.id)) return;
+
+      // 1. Find original message FIRST before marking as processed
+      const deletedMsg = await store.loadMessage(targetKey.remoteJid, targetKey.id);
+      if (!deletedMsg) return;
+
       processedDeletes.add(targetKey.id);
       if (processedDeletes.size > 500) {
         processedDeletes.delete(processedDeletes.values().next().value);
       }
 
-      const deletedMsg = await store.loadMessage(targetKey.remoteJid, targetKey.id);
-      if (!deletedMsg) return;
-      if (getMsgTimestampMs(deletedMsg) < BOT_START_TIME - 10000) return;
-
-      const from = targetKey.remoteJid;
+      const from = deletedMsg.key.remoteJid || targetKey.remoteJid;
       const myJid = sock.user.id.split(':')[0] + '@s.whatsapp.net';
 
-      // Ignore bot's own deleted messages
-      if (deletedMsg.key?.fromMe) return;
+      // Ignore bot's own self-chat alerts if deleted
+      if (deletedMsg.key?.fromMe && from === myJid) return;
 
       let rawSender = deletedMsg.key.participant || targetKey.participant || deletedMsg.key.remoteJid;
       if (!rawSender || rawSender === 'status@broadcast') return;
 
-      // Resolve @lid to real phone number JID if mapped
       const resolvedJid = normalizeJidWithLid(rawSender);
       const cleanSender = resolvedJid.includes(':') ? resolvedJid.split(':')[0] + '@s.whatsapp.net' : resolvedJid;
       const senderNumber = cleanSender.split('@')[0];
@@ -484,55 +515,70 @@ async function startBot() {
       }
       caption += `╰━━━━━━━━━━━━━━━━━━┈⊷`;
 
-      // Get pre-cached media buffer first, or download live as fallback
       const getRecoveredBuffer = async () => {
-        const cached = store.getMediaBuffer(targetKey.id);
-        if (cached) return cached;
-        return await downloadMediaMessage(
-          deletedMsg,
-          'buffer',
-          {},
-          { logger: silentLogger, reuploadRequest: sock.updateMediaMessage }
-        );
+        try {
+          const cached = await store.getMediaBuffer(deletedMsg.key.id);
+          if (cached && cached.length > 0) return cached;
+          return await downloadMediaMessage(
+            deletedMsg,
+            'buffer',
+            {},
+            { logger: silentLogger, reuploadRequest: sock.updateMediaMessage }
+          );
+        } catch (e) {
+          return null;
+        }
       };
 
       if (msgObj.imageMessage) {
         const imgBuf = await getRecoveredBuffer();
-        await sock.sendMessage(myJid, {
-          image: imgBuf,
-          caption,
-          mentions: [cleanSender]
-        });
+        if (imgBuf) {
+          await sock.sendMessage(myJid, { image: imgBuf, caption, mentions: [cleanSender] });
+        } else {
+          await sock.sendMessage(myJid, { text: caption + '\n⚠️ _(Media expired before download)_', mentions: [cleanSender] });
+        }
       } else if (msgObj.videoMessage || msgObj.ptvMessage) {
         const vidMsg = msgObj.videoMessage || msgObj.ptvMessage;
         const vidBuf = await getRecoveredBuffer();
-        await sock.sendMessage(myJid, {
-          video: vidBuf,
-          caption,
-          gifPlayback: !!vidMsg.gifPlayback,
-          mentions: [cleanSender]
-        });
+        if (vidBuf) {
+          await sock.sendMessage(myJid, {
+            video: vidBuf,
+            caption,
+            gifPlayback: !!vidMsg.gifPlayback,
+            mentions: [cleanSender]
+          });
+        } else {
+          await sock.sendMessage(myJid, { text: caption + '\n⚠️ _(Video expired before download)_', mentions: [cleanSender] });
+        }
       } else if (msgObj.audioMessage) {
         const audBuf = await getRecoveredBuffer();
         await sock.sendMessage(myJid, { text: caption, mentions: [cleanSender] });
-        await sock.sendMessage(myJid, {
-          audio: audBuf,
-          mimetype: msgObj.audioMessage.mimetype || 'audio/ogg; codecs=opus',
-          ptt: !!msgObj.audioMessage.ptt
-        });
+        if (audBuf) {
+          await sock.sendMessage(myJid, {
+            audio: audBuf,
+            mimetype: msgObj.audioMessage.mimetype || 'audio/ogg; codecs=opus',
+            ptt: !!msgObj.audioMessage.ptt
+          });
+        }
       } else if (msgObj.stickerMessage) {
         const stkBuf = await getRecoveredBuffer();
         await sock.sendMessage(myJid, { text: caption, mentions: [cleanSender] });
-        await sock.sendMessage(myJid, { sticker: stkBuf });
+        if (stkBuf) {
+          await sock.sendMessage(myJid, { sticker: stkBuf });
+        }
       } else if (msgObj.documentMessage) {
         const docBuf = await getRecoveredBuffer();
-        await sock.sendMessage(myJid, {
-          document: docBuf,
-          mimetype: msgObj.documentMessage.mimetype || 'application/octet-stream',
-          fileName: msgObj.documentMessage.fileName || 'Deleted_File',
-          caption,
-          mentions: [cleanSender]
-        });
+        if (docBuf) {
+          await sock.sendMessage(myJid, {
+            document: docBuf,
+            mimetype: msgObj.documentMessage.mimetype || 'application/octet-stream',
+            fileName: msgObj.documentMessage.fileName || 'Deleted_File',
+            caption,
+            mentions: [cleanSender]
+          });
+        } else {
+          await sock.sendMessage(myJid, { text: caption, mentions: [cleanSender] });
+        }
       } else if (msgObj.contactMessage) {
         await sock.sendMessage(myJid, { text: caption, mentions: [cleanSender] });
         await sock.sendMessage(myJid, {
@@ -566,11 +612,12 @@ async function startBot() {
       const from = msg.key.remoteJid;
       if (!from) continue;
 
-      // Catch REVOKE protocol messages arriving in messages.upsert (especially Status deletes!)
+      // Catch REVOKE protocol messages in messages.upsert (Status deletes + Chat deletes)
       const innerMsg = unwrapMessage(msg.message);
-      if (innerMsg?.protocolMessage && (innerMsg.protocolMessage.type === 0 || innerMsg.protocolMessage.type === 'REVOKE')) {
-        const revokedKey = innerMsg.protocolMessage.key;
-        if (revokedKey) {
+      const proto = innerMsg?.protocolMessage || msg.message?.protocolMessage;
+      if (proto && (proto.type === 0 || proto.type === 'REVOKE')) {
+        const revokedKey = proto.key;
+        if (revokedKey?.id) {
           await handleAntiDeleteEvent({
             remoteJid: revokedKey.remoteJid || from,
             id: revokedKey.id,
@@ -613,11 +660,11 @@ async function startBot() {
 
   sock.ev.on('message-receipt.update', () => { });
 
-  // Catch REVOKE protocol updates arriving in messages.update
   sock.ev.on('messages.update', async (chatUpdate) => {
     for (const { key, update } of chatUpdate) {
       const isDeletedMessage =
         update.message === null ||
+        update.messageStubType === 1 ||
         (update.message?.protocolMessage &&
           (update.message.protocolMessage.type === 0 || update.message.protocolMessage.type === 'REVOKE'));
 
