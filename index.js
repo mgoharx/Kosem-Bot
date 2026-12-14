@@ -224,7 +224,44 @@ async function startBot() {
     getMessage: async () => undefined
   });
 
-  store.bind(sock.ev);
+  store.bind(sock.ev, () => sock);
+
+  // ==========================================
+  // 🔴 PERMANENT LAST SEEN FREEZE (Fixes Baileys v7 Always Online Bug)
+  // ==========================================
+  const originalSendPresence = sock.sendPresenceUpdate.bind(sock);
+  sock.sendPresenceUpdate = async (type, toJid) => {
+    // Block 'available', 'composing', 'recording' completely
+    if (type !== 'unavailable') return;
+    // Always send global 'unavailable' (without toJid) so Last Seen stays frozen
+    return originalSendPresence('unavailable').catch(() => {});
+  };
+
+  let lastOfflineSync = 0;
+  const enforceOfflinePresence = () => {
+    const now = Date.now();
+    if (now - lastOfflineSync < 3000) return;
+    lastOfflineSync = now;
+    if (sock.ws?.readyState === 1) {
+      originalSendPresence('unavailable').catch(() => {});
+    }
+  };
+
+  // Counteract Baileys 7.0.0-rc.9 creds.update presence leak (#2553)
+  sock.ev.on('creds.update', () => {
+    enforceOfflinePresence();
+  });
+
+  const offlineKeepAlive = setInterval(() => {
+    if (sock.ws?.readyState === 1) {
+      originalSendPresence('unavailable').catch(() => {});
+    }
+  }, 45 * 1000);
+
+  sock.ev.on('connection.update', ({ connection }) => {
+    if (connection === 'close') clearInterval(offlineKeepAlive);
+  });
+  // ==========================================
 
   let lastActivity = Date.now();
   const INACTIVITY_TIMEOUT = 30 * 60 * 1000; 
@@ -342,14 +379,208 @@ async function startBot() {
     return jid.includes('@broadcast') || jid.includes('status.broadcast') || jid.includes('@newsletter') || jid.includes('@newsletter.');
   };
 
+  const processedDeletes = new Set();
+
+  // ==========================================
+  // 🔴 UNIFIED ANTI-DELETE & ANTI-DELETE STATUS ENGINE
+  // ==========================================
+  const handleAntiDeleteEvent = async (targetKey) => {
+    try {
+      if (!targetKey?.id || !targetKey?.remoteJid) return;
+      if (processedDeletes.has(targetKey.id)) return;
+      processedDeletes.add(targetKey.id);
+      if (processedDeletes.size > 500) {
+        processedDeletes.delete(processedDeletes.values().next().value);
+      }
+
+      const deletedMsg = await store.loadMessage(targetKey.remoteJid, targetKey.id);
+      if (!deletedMsg) return;
+      if (getMsgTimestampMs(deletedMsg) < BOT_START_TIME - 10000) return;
+
+      const from = targetKey.remoteJid;
+      const myJid = sock.user.id.split(':')[0] + '@s.whatsapp.net';
+
+      // Ignore bot's own deleted messages
+      if (deletedMsg.key?.fromMe) return;
+
+      let rawSender = deletedMsg.key.participant || targetKey.participant || deletedMsg.key.remoteJid;
+      if (!rawSender || rawSender === 'status@broadcast') return;
+
+      // Resolve @lid to real phone number JID if mapped
+      const resolvedJid = normalizeJidWithLid(rawSender);
+      const cleanSender = resolvedJid.includes(':') ? resolvedJid.split(':')[0] + '@s.whatsapp.net' : resolvedJid;
+      const senderNumber = cleanSender.split('@')[0];
+
+      const rawWrapper = deletedMsg.message;
+      if (!rawWrapper) return;
+
+      const isViewOnce = !!(
+        rawWrapper.viewOnceMessage ||
+        rawWrapper.viewOnceMessageV2 ||
+        rawWrapper.viewOnceMessageV2Extension
+      );
+
+      const msgObj = unwrapMessage(rawWrapper);
+      if (!msgObj) return;
+
+      const isGroup = from.endsWith('@g.us');
+      const isStatus = from === 'status@broadcast';
+      let chatLocation = '';
+
+      if (isStatus) {
+        chatLocation = '📢 WhatsApp Status';
+      } else if (isGroup) {
+        try {
+          const groupMeta = await handler.getGroupMetadata(sock, from);
+          chatLocation = `👥 ${groupMeta?.subject || 'Group Chat'}`;
+        } catch (e) {
+          chatLocation = '👥 Group Chat';
+        }
+      } else {
+        chatLocation = '💬 Private Chat';
+      }
+
+      const time = new Date().toLocaleTimeString('en-US', {
+        timeZone: 'Asia/Karachi',
+        hour: 'numeric',
+        minute: 'numeric',
+        hour12: true
+      });
+
+      const voTag = isViewOnce ? ' (View Once 👁️)' : '';
+      let mediaType = '';
+      if (msgObj.imageMessage) mediaType = (isStatus ? 'Status Photo' : 'Photo') + voTag;
+      else if (msgObj.videoMessage || msgObj.ptvMessage) mediaType = (isStatus ? 'Status Video' : 'Video') + voTag;
+      else if (msgObj.audioMessage) mediaType = msgObj.audioMessage.ptt ? 'Voice Note 🎙️' : 'Audio File 🎵';
+      else if (msgObj.documentMessage) mediaType = 'Document 📄';
+      else if (msgObj.stickerMessage) mediaType = 'Sticker 🎨';
+      else if (msgObj.contactMessage || msgObj.contactsArrayMessage) mediaType = 'Contact 👤';
+      else if (msgObj.locationMessage || msgObj.liveLocationMessage) mediaType = 'Location 📍';
+      else mediaType = isStatus ? 'Text Status' : 'Text Message';
+
+      const originalText =
+        msgObj.conversation ||
+        msgObj.extendedTextMessage?.text ||
+        msgObj.imageMessage?.caption ||
+        msgObj.videoMessage?.caption ||
+        msgObj.documentMessage?.caption ||
+        msgObj.documentMessage?.fileName ||
+        '';
+
+      const pushName = deletedMsg.pushName || 'Unknown';
+      const headerTitle = isStatus ? '𝐀𝐍𝐓𝐈 𝐃𝐄𝐋𝐄𝐓𝐄 𝐒𝐓𝐀𝐓𝐔𝐒' : '𝐀𝐍𝐓𝐈 𝐃𝐄𝐋𝐄𝐓𝐄';
+
+      let caption =
+        `❖ ── ✦ ${headerTitle} ✦ ── ❖\n\n` +
+        `👤 *Sender:* @${senderNumber} (${pushName})\n` +
+        `📍 *Source:* ${chatLocation}\n` +
+        `🕰️ *Time:* ${time}\n` +
+        `📦 *Type:* ${mediaType}\n`;
+
+      if (originalText) {
+        caption += `\n❖ ── ✦ 𝐂𝐎𝐍𝐓𝐄𝐍𝐓 ✦ ── ❖\n💬 ${originalText}\n`;
+      } else if (mediaType.includes('Text')) {
+        caption += `\n❖ ── ✦ 𝐂𝐎𝐍𝐓𝐄𝐍𝐓 ✦ ── ❖\n💬 [Empty / Deleted Text]\n`;
+      }
+      caption += `╰━━━━━━━━━━━━━━━━━━┈⊷`;
+
+      // Get pre-cached media buffer first, or download live as fallback
+      const getRecoveredBuffer = async () => {
+        const cached = store.getMediaBuffer(targetKey.id);
+        if (cached) return cached;
+        return await downloadMediaMessage(
+          deletedMsg,
+          'buffer',
+          {},
+          { logger: silentLogger, reuploadRequest: sock.updateMediaMessage }
+        );
+      };
+
+      if (msgObj.imageMessage) {
+        const imgBuf = await getRecoveredBuffer();
+        await sock.sendMessage(myJid, {
+          image: imgBuf,
+          caption,
+          mentions: [cleanSender]
+        });
+      } else if (msgObj.videoMessage || msgObj.ptvMessage) {
+        const vidMsg = msgObj.videoMessage || msgObj.ptvMessage;
+        const vidBuf = await getRecoveredBuffer();
+        await sock.sendMessage(myJid, {
+          video: vidBuf,
+          caption,
+          gifPlayback: !!vidMsg.gifPlayback,
+          mentions: [cleanSender]
+        });
+      } else if (msgObj.audioMessage) {
+        const audBuf = await getRecoveredBuffer();
+        await sock.sendMessage(myJid, { text: caption, mentions: [cleanSender] });
+        await sock.sendMessage(myJid, {
+          audio: audBuf,
+          mimetype: msgObj.audioMessage.mimetype || 'audio/ogg; codecs=opus',
+          ptt: !!msgObj.audioMessage.ptt
+        });
+      } else if (msgObj.stickerMessage) {
+        const stkBuf = await getRecoveredBuffer();
+        await sock.sendMessage(myJid, { text: caption, mentions: [cleanSender] });
+        await sock.sendMessage(myJid, { sticker: stkBuf });
+      } else if (msgObj.documentMessage) {
+        const docBuf = await getRecoveredBuffer();
+        await sock.sendMessage(myJid, {
+          document: docBuf,
+          mimetype: msgObj.documentMessage.mimetype || 'application/octet-stream',
+          fileName: msgObj.documentMessage.fileName || 'Deleted_File',
+          caption,
+          mentions: [cleanSender]
+        });
+      } else if (msgObj.contactMessage) {
+        await sock.sendMessage(myJid, { text: caption, mentions: [cleanSender] });
+        await sock.sendMessage(myJid, {
+          contacts: {
+            displayName: msgObj.contactMessage.displayName || 'Contact',
+            contacts: [{ vcard: msgObj.contactMessage.vcard }]
+          }
+        });
+      } else if (msgObj.locationMessage) {
+        await sock.sendMessage(myJid, { text: caption, mentions: [cleanSender] });
+        await sock.sendMessage(myJid, {
+          location: {
+            degreesLatitude: msgObj.locationMessage.degreesLatitude,
+            degreesLongitude: msgObj.locationMessage.degreesLongitude
+          }
+        });
+      } else {
+        await sock.sendMessage(myJid, { text: caption, mentions: [cleanSender] });
+      }
+    } catch (err) {
+      console.error('[Anti-Delete Error]:', err.message);
+    }
+  };
+
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
-    if (type !== 'notify') return;
+    if (type !== 'notify' && type !== 'append') return;
 
     for (const msg of messages) {
       if (!msg.message || !msg.key?.id) continue;
 
       const from = msg.key.remoteJid;
       if (!from) continue;
+
+      // Catch REVOKE protocol messages arriving in messages.upsert (especially Status deletes!)
+      const innerMsg = unwrapMessage(msg.message);
+      if (innerMsg?.protocolMessage && (innerMsg.protocolMessage.type === 0 || innerMsg.protocolMessage.type === 'REVOKE')) {
+        const revokedKey = innerMsg.protocolMessage.key;
+        if (revokedKey) {
+          await handleAntiDeleteEvent({
+            remoteJid: revokedKey.remoteJid || from,
+            id: revokedKey.id,
+            participant: revokedKey.participant || msg.key.participant
+          });
+        }
+        continue;
+      }
+
+      if (type !== 'notify') continue;
 
       const msgId = msg.key.id;
       if (processedMessages.has(msgId)) continue;
@@ -374,6 +605,7 @@ async function startBot() {
               if (groupMetadata) await handler.handleAntilink(sock, msg, groupMetadata);
             } catch (error) { }
           }
+          enforceOfflinePresence();
         });
       }
     }
@@ -381,113 +613,21 @@ async function startBot() {
 
   sock.ev.on('message-receipt.update', () => { });
 
-  // ==========================================
-  // 🔴 ANTI-DELETE & ANTI-STATUS SYSTEM
-  // ==========================================
+  // Catch REVOKE protocol updates arriving in messages.update
   sock.ev.on('messages.update', async (chatUpdate) => {
     for (const { key, update } of chatUpdate) {
-      
-      let isDeletedMessage = false;
-      if (update.message === null) isDeletedMessage = true;
-      else if (update.message?.protocolMessage && (update.message.protocolMessage.type === 0 || update.message.protocolMessage.type === 'REVOKE')) {
-          isDeletedMessage = true;
-      }
+      const isDeletedMessage =
+        update.message === null ||
+        (update.message?.protocolMessage &&
+          (update.message.protocolMessage.type === 0 || update.message.protocolMessage.type === 'REVOKE'));
 
       if (isDeletedMessage) {
-        try {
-          const deletedMsg = await store.loadMessage(key.remoteJid, key.id);
-          if (!deletedMsg || (deletedMsg.messageTimestamp * 1000) < BOT_START_TIME) return;
-
-          const from = key.remoteJid;
-          const myJid = sock.user.id.split(':')[0] + '@s.whatsapp.net';
-
-          let rawSender = deletedMsg.key.participant || deletedMsg.key.remoteJid;
-          if (!rawSender) return;
-          const cleanSender = rawSender.includes(':') ? rawSender.split(':')[0] + '@s.whatsapp.net' : rawSender;
-          const senderNumber = cleanSender.split('@')[0];
-
-          let msgObj = deletedMsg.message;
-          if (!msgObj) return;
-
-          if (msgObj.ephemeralMessage) msgObj = msgObj.ephemeralMessage.message;
-          if (msgObj.viewOnceMessage) msgObj = msgObj.viewOnceMessage.message;
-          if (msgObj.viewOnceMessageV2) msgObj = msgObj.viewOnceMessageV2.message;
-          if (msgObj.viewOnceMessageV2Extension) msgObj = msgObj.viewOnceMessageV2Extension.message;
-          if (msgObj.documentWithCaptionMessage) msgObj = msgObj.documentWithCaptionMessage.message;
-
-          const mtype = Object.keys(msgObj || {})[0];
-          if (!mtype) return;
-
-          const isGroup = from.endsWith('@g.us');
-          const isStatus = from === 'status@broadcast';
-          let chatName = '';
-
-          if (isGroup) {
-            try {
-              const groupMeta = await sock.groupMetadata(from);
-              chatName = groupMeta.subject; 
-            } catch (e) { chatName = "Group"; }
-          } else if (isStatus) {
-            chatName = "WhatsApp Status";
-          } else {
-            chatName = "Private Chat"; 
-          }
-
-          const time = new Date().toLocaleTimeString('en-US', { 
-              timeZone: 'Asia/Karachi', hour: 'numeric', minute: 'numeric', hour12: true 
-          });
-
-          let mediaType = "";
-          if (msgObj.imageMessage) mediaType = isStatus ? "Status Photo" : "Photo";
-          else if (msgObj.videoMessage || msgObj.ptvMessage) mediaType = isStatus ? "Status Video" : "Video";
-          else if (msgObj.audioMessage) mediaType = msgObj.audioMessage.ptt ? "Voice Recording" : "Audio File";
-          else if (msgObj.documentMessage) mediaType = "Document";
-          else if (msgObj.stickerMessage) mediaType = "Sticker";
-          else if (msgObj.contactMessage || msgObj.contactsArrayMessage) mediaType = "Contact";
-          else if (msgObj.locationMessage || msgObj.liveLocationMessage) mediaType = "Location";
-          else mediaType = isStatus ? "Text Status" : "Text Message";
-
-          const originalText = msgObj.conversation || 
-                               msgObj.extendedTextMessage?.text || 
-                               msgObj.imageMessage?.caption || 
-                               msgObj.videoMessage?.caption || 
-                               msgObj.documentMessage?.fileName || 
-                               msgObj.documentMessage?.caption || "";
-
-          const pushName = deletedMsg.pushName || "Unknown User";
-          
-          let caption = `❖ ── ✦ 𝐀𝐍𝐓𝐈 𝐃𝐄𝐋𝐄𝐓𝐄 ✦ ── ❖\n\n👤 *Sender:* @${senderNumber}\n📍 *Chat:* ${chatName} (${pushName})\n🕰️ *Time:* ${time}\n📦 *Deleted:* ${mediaType}\n`;
-
-          if (originalText) {
-              caption += `\n❖ ── ✦ 𝐌𝐄𝐒𝐒𝐀𝐆𝐄 ✦ ── ❖\n💬 ${originalText}`;
-          } else if (mediaType === "Text Message" || mediaType === "Text Status") {
-              caption += `\n❖ ── ✦ 𝐌𝐄𝐒𝐒𝐀𝐆𝐄 ✦ ── ❖\n💬 [Message deleted]`;
-          }
-
-          if (msgObj.imageMessage || msgObj.videoMessage) {
-              if (msgObj.imageMessage) {
-                  msgObj.imageMessage.caption = caption;
-                  msgObj.imageMessage.contextInfo = { 
-                      ...(msgObj.imageMessage.contextInfo || {}), 
-                      mentionedJid: [cleanSender] 
-                  };
-              }
-              if (msgObj.videoMessage) {
-                  msgObj.videoMessage.caption = caption;
-                  msgObj.videoMessage.contextInfo = { 
-                      ...(msgObj.videoMessage.contextInfo || {}), 
-                      mentionedJid: [cleanSender] 
-                  };
-              }
-              await sock.sendMessage(myJid, { forward: deletedMsg }).catch(()=>{});
-          } else {
-              await sock.sendMessage(myJid, { text: caption, mentions: [cleanSender] }).catch(()=>{});
-              const hasMedia = msgObj.audioMessage || msgObj.stickerMessage || msgObj.documentMessage || msgObj.contactMessage || msgObj.locationMessage;
-              if (hasMedia) {
-                await sock.sendMessage(myJid, { forward: deletedMsg }).catch(()=>{});
-              }
-          }
-        } catch (err) {} // Safe catch to prevent crashes
+        const targetId = update.message?.protocolMessage?.key?.id || key.id;
+        await handleAntiDeleteEvent({
+          remoteJid: key.remoteJid,
+          id: targetId,
+          participant: key.participant
+        });
       }
     }
   });
