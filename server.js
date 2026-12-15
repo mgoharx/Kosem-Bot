@@ -316,9 +316,46 @@ app.get('/code', async (req, res) => {
         }
     }, 120000);
 
+    async function getPairingWaVersion() {
+    try {
+        const { fetchLatestWaWebVersion } = require('@whiskeysockets/baileys');
+        const wa = await fetchLatestWaWebVersion({});
+        if (Array.isArray(wa?.version) && wa.version.length === 3) return wa.version;
+    } catch (e) {}
+    try {
+        const res = await fetch('https://raw.githubusercontent.com/WhiskeySockets/Baileys/master/packages/baileys/src/Defaults/index.ts');
+        if (res.ok) {
+            const text = await res.text();
+            const match = text.match(/version\s*=\s*\[\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\]/);
+            if (match) return [Number(match[1]), Number(match[2]), Number(match[3])];
+        }
+    } catch (e) {}
+    return [2, 3000, 1057578925];
+}
+
+app.get('/code', async (req, res) => {
+    let phoneNumber = req.query.number;
+    if (!phoneNumber) return res.status(400).json({ error: 'Number is required' });
+    phoneNumber = phoneNumber.replace(/[^0-9]/g, '');
+
+    if (phoneNumber.startsWith('0') || phoneNumber.length < 10) {
+        return res.status(400).json({ error: 'Enter number with country code (e.g. 923001234567)' });
+    }
+
+    const tempSessionName = `kosem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const sessionPath = path.join(__dirname, tempSessionName);
+    let pairingRequested = false;
+    let isPaired = false;
+
+    const cleanupTimer = setTimeout(() => {
+        if (!isPaired) {
+            try { fs.rmSync(sessionPath, { recursive: true, force: true }); } catch (e) {}
+        }
+    }, 120000);
+
     async function startKosem() {
         const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
-        const { version } = await fetchLatestBaileysVersion();
+        const version = await getPairingWaVersion();
 
         const sock = makeWASocket({
             version,
@@ -335,6 +372,7 @@ app.get('/code', async (req, res) => {
         sock.ev.on('connection.update', async (update) => {
             const { connection, lastDisconnect, qr } = update;
 
+            // Request pairing code once Noise handshake is complete (qr event emitted)
             if (qr && !pairingRequested && !sock.authState.creds.registered) {
                 pairingRequested = true;
                 await new Promise(r => setTimeout(r, 1000));
@@ -374,7 +412,7 @@ app.get('/code', async (req, res) => {
                     startKosem();
                 } else {
                     clearTimeout(cleanupTimer);
-                    if (!res.headersSent) res.json({ error: 'Connection closed by WhatsApp. Try again.' });
+                    if (!res.headersSent) res.json({ error: `WhatsApp closed connection (${reason || 'Error'}). Try again.` });
                     setTimeout(() => {
                         try { fs.rmSync(sessionPath, { recursive: true, force: true }); } catch (e) {}
                     }, 3000);
