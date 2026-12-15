@@ -310,7 +310,6 @@ app.get('/code', async (req, res) => {
     let pairingRequested = false;
     let isPaired = false;
 
-    // Auto-cleanup dangling sockets after 2 mins so WhatsApp never blocks push notifications
     const cleanupTimer = setTimeout(() => {
         if (!isPaired) {
             try { fs.rmSync(sessionPath, { recursive: true, force: true }); } catch (e) {}
@@ -319,13 +318,7 @@ app.get('/code', async (req, res) => {
 
     async function startKosem() {
         const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
-        let version;
-        try {
-            const latest = await fetchLatestBaileysVersion();
-            version = latest.version;
-        } catch (e) {
-            version = [2, 3000, 1025190524];
-        }
+        const { version } = await fetchLatestBaileysVersion();
 
         const sock = makeWASocket({
             version,
@@ -334,33 +327,27 @@ app.get('/code', async (req, res) => {
             printQRInTerminal: false,
             browser: Browsers.ubuntu('Chrome'),
             syncFullHistory: false,
-            markOnlineOnConnect: false,
-            connectTimeoutMs: 60000,
-            keepAliveIntervalMs: 15000
+            markOnlineOnConnect: false
         });
 
         sock.ev.on('creds.update', saveCreds);
 
-        const requestCodeWhenReady = async () => {
-            if (pairingRequested || sock.authState.creds.registered || res.headersSent) return;
-            pairingRequested = true;
-            await new Promise(r => setTimeout(r, 1500));
-            try {
-                let code = await sock.requestPairingCode(phoneNumber);
-                code = code?.match(/.{1,4}/g)?.join('-') || code;
-                if (!res.headersSent) res.json({ code });
-            } catch (err) {
-                pairingRequested = false;
-                if (!res.headersSent) res.json({ error: 'Failed to send pairing notification. Try again.' });
-            }
-        };
-
         sock.ev.on('connection.update', async (update) => {
             const { connection, lastDisconnect, qr } = update;
 
-            // Trigger pairing request only after WebSocket handshake / QR init is active
-            if ((connection === 'connecting' || qr) && !pairingRequested) {
-                requestCodeWhenReady();
+            // Baileys v7 official trigger: wait for 'qr' event so Noise handshake is 100% ready
+            if (qr && !pairingRequested && !sock.authState.creds.registered) {
+                pairingRequested = true;
+                try {
+                    let code = await sock.requestPairingCode(phoneNumber);
+                    code = code?.match(/.{1,4}/g)?.join('-') || code;
+                    if (!res.headersSent) res.json({ code });
+                } catch (err) {
+                    pairingRequested = false;
+                    if (!res.headersSent) {
+                        res.json({ error: err?.message || 'WhatsApp refused pairing request. Try again in 1 min.' });
+                    }
+                }
             }
 
             if (connection === 'open') {
@@ -387,7 +374,7 @@ app.get('/code', async (req, res) => {
                     startKosem();
                 } else {
                     clearTimeout(cleanupTimer);
-                    if (!res.headersSent) res.json({ error: 'WhatsApp rejected connection. Try again.' });
+                    if (!res.headersSent) res.json({ error: 'Connection closed by WhatsApp. Try again.' });
                     setTimeout(() => {
                         try { fs.rmSync(sessionPath, { recursive: true, force: true }); } catch (e) {}
                     }, 3000);
