@@ -23,7 +23,7 @@
         "@bochilteam/scraper-facebook": "^5.0.0",
         "@bochilteam/scraper-tiktok": "^5.0.0",
         "@vitalets/google-translate-api": "^9.2.1",
-        "@whiskeysockets/baileys": "^7.2.0",
+        "@whiskeysockets/baileys": "^7.0.1",
         "axios": "^1.15.0",
         "canvas": "^3.2.1",
         "chalk": "^4.1.2",
