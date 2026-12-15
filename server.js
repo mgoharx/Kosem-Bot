@@ -1,5 +1,12 @@
 const express = require('express');
-const { default: makeWASocket, useMultiFileAuthState, fetchLatestBaileysVersion, Browsers, DisconnectReason } = require('@whiskeysockets/baileys');
+const {
+    default: makeWASocket,
+    useMultiFileAuthState,
+    fetchLatestWaWebVersion,
+    fetchLatestBaileysVersion,
+    Browsers,
+    DisconnectReason
+} = require('@whiskeysockets/baileys');
 const pino = require('pino');
 const fs = require('fs');
 const path = require('path');
@@ -14,6 +21,36 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 
 app.use(express.json());
+
+// 🌐 LIVE WA WEB VERSION RESOLVER (Fixes stale version 405 error & pairing push notification)
+async function getLiveWaVersion() {
+    try {
+        const wa = await fetchLatestWaWebVersion({});
+        if (Array.isArray(wa?.version) && wa.version.length === 3) {
+            return wa.version;
+        }
+    } catch (e) {}
+
+    try {
+        const res = await fetch('https://raw.githubusercontent.com/WhiskeySockets/Baileys/master/packages/baileys/src/Defaults/index.ts');
+        if (res.ok) {
+            const text = await res.text();
+            const match = text.match(/version\s*=\s*\[\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\]/);
+            if (match) {
+                return [Number(match[1]), Number(match[2]), Number(match[3])];
+            }
+        }
+    } catch (e) {}
+
+    try {
+        const fallback = await fetchLatestBaileysVersion();
+        if (Array.isArray(fallback?.version) && fallback.version.length === 3) {
+            return fallback.version;
+        }
+    } catch (e) {}
+
+    return [2, 3000, 1058448691];
+}
 
 // 📝 LIVE LOGS SYSTEM
 const clients = [];
@@ -316,54 +353,17 @@ app.get('/code', async (req, res) => {
         }
     }, 120000);
 
-    async function getPairingWaVersion() {
-    try {
-        const { fetchLatestWaWebVersion } = require('@whiskeysockets/baileys');
-        const wa = await fetchLatestWaWebVersion({});
-        if (Array.isArray(wa?.version) && wa.version.length === 3) return wa.version;
-    } catch (e) {}
-    try {
-        const res = await fetch('https://raw.githubusercontent.com/WhiskeySockets/Baileys/master/packages/baileys/src/Defaults/index.ts');
-        if (res.ok) {
-            const text = await res.text();
-            const match = text.match(/version\s*=\s*\[\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\]/);
-            if (match) return [Number(match[1]), Number(match[2]), Number(match[3])];
-        }
-    } catch (e) {}
-    return [2, 3000, 1057578925];
-}
-
-app.get('/code', async (req, res) => {
-    let phoneNumber = req.query.number;
-    if (!phoneNumber) return res.status(400).json({ error: 'Number is required' });
-    phoneNumber = phoneNumber.replace(/[^0-9]/g, '');
-
-    if (phoneNumber.startsWith('0') || phoneNumber.length < 10) {
-        return res.status(400).json({ error: 'Enter number with country code (e.g. 923001234567)' });
-    }
-
-    const tempSessionName = `kosem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    const sessionPath = path.join(__dirname, tempSessionName);
-    let pairingRequested = false;
-    let isPaired = false;
-
-    const cleanupTimer = setTimeout(() => {
-        if (!isPaired) {
-            try { fs.rmSync(sessionPath, { recursive: true, force: true }); } catch (e) {}
-        }
-    }, 120000);
-
     async function startKosem() {
         const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
-        const version = await getPairingWaVersion();
+        const version = await getLiveWaVersion();
 
         const sock = makeWASocket({
-            version,
-            auth: state,
-            logger: pino({ level: 'silent' }),
+            version, 
+            auth: state, 
+            logger: pino({ level: 'silent' }), 
             printQRInTerminal: false,
-            browser: Browsers.ubuntu('Chrome'),
-            syncFullHistory: false,
+            browser: Browsers.ubuntu('Chrome'), 
+            syncFullHistory: false, 
             markOnlineOnConnect: false
         });
 
@@ -372,7 +372,6 @@ app.get('/code', async (req, res) => {
         sock.ev.on('connection.update', async (update) => {
             const { connection, lastDisconnect, qr } = update;
 
-            // Request pairing code once Noise handshake is complete (qr event emitted)
             if (qr && !pairingRequested && !sock.authState.creds.registered) {
                 pairingRequested = true;
                 await new Promise(r => setTimeout(r, 1000));
@@ -397,24 +396,24 @@ app.get('/code', async (req, res) => {
                     const compressed = zlib.gzipSync(credsData);
                     const base64Session = compressed.toString('base64');
                     const finalSessionId = `Kosem!${base64Session}`;
-
+                    
                     const myCleanNumber = sock.user.id.split(':')[0] + '@s.whatsapp.net';
                     await sock.sendMessage(myCleanNumber, { text: finalSessionId });
 
                     setTimeout(() => {
-                        try { sock.ws.close(); } catch (e) {}
-                        try { fs.rmSync(sessionPath, { recursive: true, force: true }); } catch (e) {}
+                        try { sock.ws.close(); } catch(e){}
+                        try { fs.rmSync(sessionPath, { recursive: true, force: true }); } catch(e){}
                     }, 5000);
                 } catch (e) { console.error(e); }
             } else if (connection === 'close') {
                 const reason = lastDisconnect?.error?.output?.statusCode;
                 if (reason === DisconnectReason.restartRequired || reason === 515 || reason === 408 || reason === 503) {
-                    startKosem();
+                    startKosem(); 
                 } else {
                     clearTimeout(cleanupTimer);
                     if (!res.headersSent) res.json({ error: `WhatsApp closed connection (${reason || 'Error'}). Try again.` });
                     setTimeout(() => {
-                        try { fs.rmSync(sessionPath, { recursive: true, force: true }); } catch (e) {}
+                        try { fs.rmSync(sessionPath, { recursive: true, force: true }); } catch(e){}
                     }, 3000);
                 }
             }
@@ -431,12 +430,12 @@ app.get('/code', async (req, res) => {
 // 📡 API: SMART QR CODE GENERATOR
 // ==========================================
 app.get('/api/qr', async (req, res) => {
-    const tempSessionName = `kosem_qr_${Date.now()}`;
+    const tempSessionName = `kosem_qr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const sessionPath = path.join(__dirname, tempSessionName);
 
     async function startKosemQR() {
         const { state, saveCreds } = await useMultiFileAuthState(sessionPath);
-        const { version } = await fetchLatestBaileysVersion();
+        const version = await getLiveWaVersion();
 
         const sock = makeWASocket({
             version, 
@@ -459,6 +458,7 @@ app.get('/api/qr', async (req, res) => {
 
             if (connection === 'open') {
                 try {
+                    await new Promise(r => setTimeout(r, 1500));
                     const credsData = fs.readFileSync(path.join(sessionPath, 'creds.json'));
                     const compressed = zlib.gzipSync(credsData);
                     const base64Session = compressed.toString('base64');
@@ -480,7 +480,7 @@ app.get('/api/qr', async (req, res) => {
                     if (!res.headersSent) res.json({ error: 'Failed to generate QR.' });
                     setTimeout(() => {
                         try { fs.rmSync(sessionPath, { recursive: true, force: true }); } catch(e){}
-                    }, 5000);
+                    }, 3000);
                 }
             }
         });
@@ -494,5 +494,3 @@ app.get('/api/qr', async (req, res) => {
 app.listen(PORT, () => {
     console.log(`🚀 Kosem Pairing Server live on port ${PORT}`);
 });
-
-        
