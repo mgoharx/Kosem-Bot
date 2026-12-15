@@ -494,3 +494,5 @@ app.get('/api/qr', async (req, res) => {
 app.listen(PORT, () => {
     console.log(`🚀 Kosem Pairing Server live on port ${PORT}`);
 });
+
+        
