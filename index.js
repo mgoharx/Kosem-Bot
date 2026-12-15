@@ -36,7 +36,6 @@ console.warn = (...args) => {
 };
 // ==========================================
 
-// ⏱️ BOT UPTIME TRACKER
 const BOT_START_TIME = Date.now();
 
 const { initializeTempSystem } = require('./utils/tempManager');
@@ -49,6 +48,7 @@ const {
   default: makeWASocket,
   useMultiFileAuthState,
   DisconnectReason,
+  fetchLatestWaWebVersion,
   fetchLatestBaileysVersion,
   downloadMediaMessage,
   Browsers
@@ -74,6 +74,38 @@ function cleanupPuppeteerCache() {
   } catch (err) {}
 }
 
+// ==========================================
+// 🌐 LIVE WA WEB VERSION RESOLVER (Fixes GitHub Issue #2987 405 Error)
+// ==========================================
+async function getLiveWaVersion() {
+  try {
+    const wa = await fetchLatestWaWebVersion({});
+    if (Array.isArray(wa?.version) && wa.version.length === 3) {
+      return wa.version;
+    }
+  } catch (e) {}
+
+  try {
+    const res = await fetch('https://raw.githubusercontent.com/WhiskeySockets/Baileys/master/packages/baileys/src/Defaults/index.ts');
+    if (res.ok) {
+      const text = await res.text();
+      const match = text.match(/version\s*=\s*\[\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\]/);
+      if (match) {
+        return [Number(match[1]), Number(match[2]), Number(match[3])];
+      }
+    }
+  } catch (e) {}
+
+  try {
+    const fallback = await fetchLatestBaileysVersion();
+    if (Array.isArray(fallback?.version) && fallback.version.length === 3) {
+      return fallback.version;
+    }
+  } catch (e) {}
+
+  return [2, 3000, 1057578925];
+}
+
 // Safe timestamp extractor
 const getMsgTimestampMs = (msg) => {
   let ts = msg?.messageTimestamp;
@@ -96,7 +128,7 @@ const unwrapMessage = (message) => {
   return m;
 };
 
-// Optimized in-memory store with Instant Media Pre-Cache for Anti-Delete & Status
+// Optimized in-memory store with Media Pre-Cache for Anti-Delete & Anti-Status
 const store = {
   messages: new Map(),
   mediaCache: new Map(),
@@ -111,7 +143,7 @@ const store = {
       for (const msg of messages) {
         if (!msg.key?.id || !msg.message) continue;
 
-        // Ignore revoke protocol frames so original message stays intact
+        // Do not overwrite original stored message with a revoke frame
         const inner = unwrapMessage(msg.message);
         const proto = inner?.protocolMessage || msg.message?.protocolMessage;
         if (proto && (proto.type === 0 || proto.type === 'REVOKE')) continue;
@@ -132,7 +164,7 @@ const store = {
           chatMsgs.delete(oldestKey);
         }
 
-        // Pre-cache Status & Chat media immediately before sender deletes it
+        // Pre-cache Status & Chat media immediately before deletion
         const mediaObj =
           inner?.imageMessage ||
           inner?.videoMessage ||
@@ -181,7 +213,7 @@ const store = {
     if (jid && store.messages.get(jid)?.has(id)) {
       return store.messages.get(jid).get(id);
     }
-    // Global fallback scan by message ID (fixes @lid vs @s.whatsapp.net mismatch)
+    // Global scan by message ID (handles @lid vs @s.whatsapp.net differences)
     for (const [, chatMsgs] of store.messages.entries()) {
       if (chatMsgs.has(id)) {
         return chatMsgs.get(id);
@@ -208,7 +240,7 @@ async function startBot() {
 
   if (botSessionID && botSessionID.startsWith('Kosem!') && !fs.existsSync(sessionFile)) {
     try {
-      console.log("[📥] Auth: Downloading Session ID data...");
+      console.log('[📥] Auth: Downloading Session ID data...');
       const [header, b64data] = botSessionID.split('!');
 
       if (header === 'Kosem' && b64data) {
@@ -225,7 +257,7 @@ async function startBot() {
   }
 
   const { state, saveCreds } = await useMultiFileAuthState(sessionFolder);
-  const { version } = await fetchLatestBaileysVersion();
+  const version = await getLiveWaVersion();
   const silentLogger = pino({ level: 'silent' });
 
   const sock = makeWASocket({
@@ -243,35 +275,33 @@ async function startBot() {
     }
   });
 
-  store.bind(sock.ev, () => sock, silentLogger);
+  // ==========================================
+  // 🔴 ISSUE #2553 FIX: STOP ALWAYS-ONLINE / LAST SEEN DISTURB
+  // Prevents Baileys from sending <presence/> on partial creds.update
+  // ==========================================
+  const origEvEmit = sock.ev.emit.bind(sock.ev);
+  sock.ev.emit = (event, ...args) => {
+    if (event === 'creds.update' && args[0] && !args[0].me && state.creds?.me) {
+      args[0].me = state.creds.me;
+    }
+    return origEvEmit(event, ...args);
+  };
 
-  // ==========================================
-  // 🔴 PERMANENT LAST SEEN FREEZE (Fixes Always Online Bug)
-  // ==========================================
   const originalSendPresence = sock.sendPresenceUpdate.bind(sock);
   sock.sendPresenceUpdate = async (type) => {
     if (type !== 'unavailable') return;
     return originalSendPresence('unavailable').catch(() => {});
   };
-
-  let lastOfflineSync = 0;
-  const enforceOfflinePresence = () => {
-    const now = Date.now();
-    if (now - lastOfflineSync < 3000) return;
-    lastOfflineSync = now;
-    if (sock.ws?.readyState === 1) {
-      originalSendPresence('unavailable').catch(() => {});
-    }
-  };
-
-  sock.ev.on('creds.update', enforceOfflinePresence);
-
-  const offlineKeepAlive = setInterval(() => {
-    if (sock.ws?.readyState === 1) {
-      originalSendPresence('unavailable').catch(() => {});
-    }
-  }, 45 * 1000);
   // ==========================================
+
+  // Issue #2858 Fix: Ack top-level CB:status stanzas so connection doesn't drop every 50 min
+  if (sock.ws && typeof sock.sendMessageAck === 'function') {
+    sock.ws.on('CB:status', (node) => {
+      sock.sendMessageAck(node).catch(() => {});
+    });
+  }
+
+  store.bind(sock.ev, () => sock, silentLogger);
 
   let lastActivity = Date.now();
   const INACTIVITY_TIMEOUT = 30 * 60 * 1000;
@@ -289,10 +319,7 @@ async function startBot() {
   sock.ev.on('connection.update', (update) => {
     const { connection } = update;
     if (connection === 'open') lastActivity = Date.now();
-    else if (connection === 'close') {
-      clearInterval(watchdogInterval);
-      clearInterval(offlineKeepAlive);
-    }
+    else if (connection === 'close') clearInterval(watchdogInterval);
   });
 
   sock.ev.on('connection.update', async (update) => {
@@ -306,19 +333,18 @@ async function startBot() {
     if (connection === 'close') {
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       const errorMessage = lastDisconnect?.error?.message || String(lastDisconnect?.error) || 'Unknown error';
-      let shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+      const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
 
       if (statusCode === 409 || errorMessage.toLowerCase().includes('conflict')) {
         console.log('\n[🚨] CRITICAL ERROR: Stream Conflict Detected (409)!');
         console.log('[💀] System: Multiple instances fighting for connection. Terminating ghost process...\n');
         process.exit(1);
+      } else if (!shouldReconnect) {
+        console.log(`[🚨] Auth: Session logged out or expired (Code: ${statusCode} | ${errorMessage}).`);
+        console.log('[🔑] Action: Please generate a new Kosem! Session ID from your pairing site and update SESSION_ID.');
       } else {
-        if (statusCode === 515 || statusCode === 503 || statusCode === 408) {
-          console.log(`[⚠️] Network: Connection closed (Code: ${statusCode}). Reconnecting...`);
-        } else {
-          console.log(`[⚠️] Network: Connection closed (${errorMessage}). Reconnecting: ${shouldReconnect}`);
-        }
-        if (shouldReconnect) setTimeout(() => startBot(), 3000);
+        console.log(`[⚠️] Network: Connection closed (Code: ${statusCode} | ${errorMessage}). Reconnecting in 3s...`);
+        setTimeout(() => startBot(), 3000);
       }
     } else if (connection === 'open') {
       await originalSendPresence('unavailable').catch(() => {});
@@ -391,7 +417,7 @@ async function startBot() {
       if (!targetKey?.id) return;
       if (processedDeletes.has(targetKey.id)) return;
 
-      // Search original message FIRST before marking ID as processed
+      // Find original message FIRST before marking as processed
       const deletedMsg = await store.loadMessage(targetKey.remoteJid, targetKey.id);
       if (!deletedMsg) return;
 
@@ -505,7 +531,8 @@ async function startBot() {
         if (imgBuf) {
           await sock.sendMessage(myJid, { image: imgBuf, caption, mentions: [cleanSender] });
         } else {
-          await sock.sendMessage(myJid, { text: caption + '\n⚠️ _(Media expired before download)_', mentions: [cleanSender] });
+          await sock.sendMessage(myJid, { text: caption, mentions: [cleanSender] });
+          await sock.sendMessage(myJid, { forward: deletedMsg }).catch(() => {});
         }
       } else if (msgObj.videoMessage || msgObj.ptvMessage) {
         const vidMsg = msgObj.videoMessage || msgObj.ptvMessage;
@@ -518,7 +545,8 @@ async function startBot() {
             mentions: [cleanSender]
           });
         } else {
-          await sock.sendMessage(myJid, { text: caption + '\n⚠️ _(Video expired before download)_', mentions: [cleanSender] });
+          await sock.sendMessage(myJid, { text: caption, mentions: [cleanSender] });
+          await sock.sendMessage(myJid, { forward: deletedMsg }).catch(() => {});
         }
       } else if (msgObj.audioMessage) {
         const audBuf = await getRecoveredBuffer();
@@ -529,12 +557,16 @@ async function startBot() {
             mimetype: msgObj.audioMessage.mimetype || 'audio/ogg; codecs=opus',
             ptt: !!msgObj.audioMessage.ptt
           });
+        } else {
+          await sock.sendMessage(myJid, { forward: deletedMsg }).catch(() => {});
         }
       } else if (msgObj.stickerMessage) {
         const stkBuf = await getRecoveredBuffer();
         await sock.sendMessage(myJid, { text: caption, mentions: [cleanSender] });
         if (stkBuf) {
           await sock.sendMessage(myJid, { sticker: stkBuf });
+        } else {
+          await sock.sendMessage(myJid, { forward: deletedMsg }).catch(() => {});
         }
       } else if (msgObj.documentMessage) {
         const docBuf = await getRecoveredBuffer();
@@ -548,23 +580,11 @@ async function startBot() {
           });
         } else {
           await sock.sendMessage(myJid, { text: caption, mentions: [cleanSender] });
+          await sock.sendMessage(myJid, { forward: deletedMsg }).catch(() => {});
         }
-      } else if (msgObj.contactMessage) {
+      } else if (msgObj.contactMessage || msgObj.contactsArrayMessage || msgObj.locationMessage || msgObj.liveLocationMessage) {
         await sock.sendMessage(myJid, { text: caption, mentions: [cleanSender] });
-        await sock.sendMessage(myJid, {
-          contacts: {
-            displayName: msgObj.contactMessage.displayName || 'Contact',
-            contacts: [{ vcard: msgObj.contactMessage.vcard }]
-          }
-        });
-      } else if (msgObj.locationMessage) {
-        await sock.sendMessage(myJid, { text: caption, mentions: [cleanSender] });
-        await sock.sendMessage(myJid, {
-          location: {
-            degreesLatitude: msgObj.locationMessage.degreesLatitude,
-            degreesLongitude: msgObj.locationMessage.degreesLongitude
-          }
-        });
+        await sock.sendMessage(myJid, { forward: deletedMsg }).catch(() => {});
       } else {
         await sock.sendMessage(myJid, { text: caption, mentions: [cleanSender] });
       }
@@ -622,7 +642,6 @@ async function startBot() {
               if (groupMetadata) await handler.handleAntilink(sock, msg, groupMetadata);
             } catch (error) { }
           }
-          enforceOfflinePresence();
         });
       }
     }
