@@ -36,7 +36,7 @@ console.warn = (...args) => {
 };
 // ==========================================
 
-// ⏱️ BOT UPTIME TRACKER (For Anti-Spam Fix)
+// ⏱️ BOT UPTIME TRACKER
 const BOT_START_TIME = Date.now();
 
 const { initializeTempSystem } = require('./utils/tempManager');
@@ -44,14 +44,14 @@ const { startCleanup } = require('./utils/cleanup');
 initializeTempSystem();
 startCleanup();
 
-// Now safe to load libraries
 const pino = require('pino');
 const {
   default: makeWASocket,
   useMultiFileAuthState,
   DisconnectReason,
   fetchLatestBaileysVersion,
-  downloadMediaMessage
+  downloadMediaMessage,
+  Browsers
 } = require('@whiskeysockets/baileys');
 const qrcode = require('qrcode-terminal');
 const config = require('./config');
@@ -74,7 +74,7 @@ function cleanupPuppeteerCache() {
   } catch (err) {}
 }
 
-// Safe timestamp extractor (handles Long objects & seconds/ms)
+// Safe timestamp extractor
 const getMsgTimestampMs = (msg) => {
   let ts = msg?.messageTimestamp;
   if (!ts) return Date.now();
@@ -96,27 +96,7 @@ const unwrapMessage = (message) => {
   return m;
 };
 
-const getMsgTimestampMs = (msg) => {
-  let ts = msg?.messageTimestamp;
-  if (!ts) return Date.now();
-  if (typeof ts === 'object') ts = ts.low || ts.toNumber?.() || 0;
-  ts = Number(ts);
-  if (!ts || isNaN(ts)) return Date.now();
-  return ts > 10000000000 ? ts : ts * 1000;
-};
-
-const unwrapMessage = (message) => {
-  let m = message;
-  if (!m) return null;
-  if (m.ephemeralMessage) m = m.ephemeralMessage.message;
-  if (m.viewOnceMessage) m = m.viewOnceMessage.message;
-  if (m.viewOnceMessageV2) m = m.viewOnceMessageV2.message;
-  if (m.viewOnceMessageV2Extension) m = m.viewOnceMessageV2Extension.message;
-  if (m.documentWithCaptionMessage) m = m.documentWithCaptionMessage.message;
-  return m;
-};
-
-// Optimized in-memory store with Instant Media Promise Pre-Cache
+// Optimized in-memory store with Instant Media Pre-Cache for Anti-Delete & Status
 const store = {
   messages: new Map(),
   mediaCache: new Map(),
@@ -124,15 +104,17 @@ const store = {
   maxPerChat: 500,
   maxMediaItems: 80,
 
-  bind: (ev, getSock) => {
+  bind: (ev, getSock, logger) => {
     ev.on('messages.upsert', ({ messages, type }) => {
       if (type !== 'notify' && type !== 'append') return;
 
       for (const msg of messages) {
         if (!msg.key?.id || !msg.message) continue;
 
+        // Ignore revoke protocol frames so original message stays intact
         const inner = unwrapMessage(msg.message);
-        if (inner?.protocolMessage?.type === 0 || inner?.protocolMessage?.type === 'REVOKE') continue;
+        const proto = inner?.protocolMessage || msg.message?.protocolMessage;
+        if (proto && (proto.type === 0 || proto.type === 'REVOKE')) continue;
 
         const msgTimeMs = getMsgTimestampMs(msg);
         if (msgTimeMs < BOT_START_TIME - 15000) continue;
@@ -150,7 +132,7 @@ const store = {
           chatMsgs.delete(oldestKey);
         }
 
-        // Start downloading Status/Chat media immediately so fast deletes are caught
+        // Pre-cache Status & Chat media immediately before sender deletes it
         const mediaObj =
           inner?.imageMessage ||
           inner?.videoMessage ||
@@ -169,7 +151,7 @@ const store = {
             'buffer',
             {},
             {
-              logger: pino({ level: 'silent' }),
+              logger,
               reuploadRequest: activeSock?.updateMediaMessage
             }
           )
@@ -199,7 +181,7 @@ const store = {
     if (jid && store.messages.get(jid)?.has(id)) {
       return store.messages.get(jid).get(id);
     }
-    // Global fallback scan by unique message ID (solves @lid vs @s.whatsapp.net mismatch)
+    // Global fallback scan by message ID (fixes @lid vs @s.whatsapp.net mismatch)
     for (const [, chatMsgs] of store.messages.entries()) {
       if (chatMsgs.has(id)) {
         return chatMsgs.get(id);
@@ -216,7 +198,7 @@ const store = {
 };
 
 const processedMessages = new Set();
-setInterval(() => processedMessages.clear(), 5 * 60 * 1000); 
+setInterval(() => processedMessages.clear(), 5 * 60 * 1000);
 
 // Main connection function
 async function startBot() {
@@ -244,26 +226,27 @@ async function startBot() {
 
   const { state, saveCreds } = await useMultiFileAuthState(sessionFolder);
   const { version } = await fetchLatestBaileysVersion();
-  
-  // 🔇 STRICT LOG SILENCING: This permanently disables the SessionEntry/Buffer logs
   const silentLogger = pino({ level: 'silent' });
 
   const sock = makeWASocket({
     version,
     logger: silentLogger,
     printQRInTerminal: false,
-    browser: ['Chrome', 'Windows', '10.0'],
+    browser: Browsers.ubuntu('Chrome'),
     auth: state,
     syncFullHistory: false,
     downloadHistory: false,
     markOnlineOnConnect: false,
-    getMessage: async () => undefined
+    getMessage: async (key) => {
+      const stored = await store.loadMessage(key.remoteJid, key.id);
+      return stored?.message || undefined;
+    }
   });
 
-  store.bind(sock.ev, () => sock);
+  store.bind(sock.ev, () => sock, silentLogger);
 
   // ==========================================
-  // 🔴 PERMANENT LAST SEEN FREEZE (Fixes Baileys v7 Always Online Bug)
+  // 🔴 PERMANENT LAST SEEN FREEZE (Fixes Always Online Bug)
   // ==========================================
   const originalSendPresence = sock.sendPresenceUpdate.bind(sock);
   sock.sendPresenceUpdate = async (type) => {
@@ -288,14 +271,10 @@ async function startBot() {
       originalSendPresence('unavailable').catch(() => {});
     }
   }, 45 * 1000);
-
-  sock.ev.on('connection.update', ({ connection }) => {
-    if (connection === 'close') clearInterval(offlineKeepAlive);
-  });
   // ==========================================
 
   let lastActivity = Date.now();
-  const INACTIVITY_TIMEOUT = 30 * 60 * 1000; 
+  const INACTIVITY_TIMEOUT = 30 * 60 * 1000;
 
   sock.ev.on('messages.upsert', () => { lastActivity = Date.now(); });
 
@@ -310,15 +289,18 @@ async function startBot() {
   sock.ev.on('connection.update', (update) => {
     const { connection } = update;
     if (connection === 'open') lastActivity = Date.now();
-    else if (connection === 'close') clearInterval(watchdogInterval);
+    else if (connection === 'close') {
+      clearInterval(watchdogInterval);
+      clearInterval(offlineKeepAlive);
+    }
   });
 
   sock.ev.on('connection.update', async (update) => {
     const { connection, lastDisconnect, qr } = update;
 
     if (qr) {
-        console.log('\n[📱] Scan this QR code with WhatsApp:\n');
-        qrcode.generate(qr, { small: true });
+      console.log('\n[📱] Scan this QR code with WhatsApp:\n');
+      qrcode.generate(qr, { small: true });
     }
 
     if (connection === 'close') {
@@ -326,11 +308,10 @@ async function startBot() {
       const errorMessage = lastDisconnect?.error?.message || String(lastDisconnect?.error) || 'Unknown error';
       let shouldReconnect = statusCode !== DisconnectReason.loggedOut;
 
-      // 🚨 GHOST PROCESS KILLER (Fixes the Double Bot Issue)
       if (statusCode === 409 || errorMessage.toLowerCase().includes('conflict')) {
         console.log('\n[🚨] CRITICAL ERROR: Stream Conflict Detected (409)!');
         console.log('[💀] System: Multiple instances fighting for connection. Terminating ghost process...\n');
-        process.exit(1); 
+        process.exit(1);
       } else {
         if (statusCode === 515 || statusCode === 503 || statusCode === 408) {
           console.log(`[⚠️] Network: Connection closed (Code: ${statusCode}). Reconnecting...`);
@@ -340,15 +321,10 @@ async function startBot() {
         if (shouldReconnect) setTimeout(() => startBot(), 3000);
       }
     } else if (connection === 'open') {
-      
-      // ==========================================
-      // 🔴 THE FIX: FREEZE LAST SEEN (Offline Mode)
-      // ==========================================
-      await sock.sendPresenceUpdate('unavailable');
-      // ==========================================
+      await originalSendPresence('unavailable').catch(() => {});
 
       const ownerNames = Array.isArray(config.ownerName) ? config.ownerName.join(', ') : config.ownerName;
-      
+
       console.log('\n[✅] CONNECTION ESTABLISHED SUCCESSFULLY');
       console.log(`[📱] Number : +${sock.user.id.split(':')[0]}`);
       console.log(`[🤖] Bot    : ${config.botName}`);
@@ -359,13 +335,10 @@ async function startBot() {
       if (config.autoBio) await sock.updateProfileStatus(`${config.botName} | Active 24/7`);
       handler.initializeAntiCall(sock);
 
-      // ==========================================
-      // 🚀 THE FIX: CUSTOM VIP BOOT MESSAGE
-      // ==========================================
       try {
-        const myJid = sock.user.id.split(':')[0] + '@s.whatsapp.net'; // Aapka apna chat "You"
+        const myJid = sock.user.id.split(':')[0] + '@s.whatsapp.net';
         const botName = config.botName || 'Kosem Bot';
-        
+
         const bootText = `❖ ─── ✦ 𝐁𝐎𝐓 𝐀𝐂𝐓𝐈𝐕𝐄 ✦ ─── ❖\n\n` +
                          `✨ *${botName} is successfully connected and Online!*\n\n` +
                          `👑 *Owner:* ${ownerNames}\n` +
@@ -378,9 +351,8 @@ async function startBot() {
           contextInfo: {
             forwardingScore: 999,
             isForwarded: true,
-            // Sirf Channel Banner aur native "View channel" button aayega
             forwardedNewsletterMessageInfo: {
-              newsletterJid: '120363427491383372@newsletter', // Aapki Channel JID
+              newsletterJid: '120363427491383372@newsletter',
               newsletterName: `✨ ${botName} Official`,
               serverMessageId: -1
             }
@@ -390,11 +362,10 @@ async function startBot() {
       } catch (err) {
         console.log('[⚠️] Warning: Failed to send boot message.', err);
       }
-      // ==========================================
 
       const now = Date.now();
       for (const [jid, chatMsgs] of store.messages.entries()) {
-        const timestamps = Array.from(chatMsgs.values()).map(m => m.messageTimestamp * 1000 || 0);
+        const timestamps = Array.from(chatMsgs.values()).map(m => getMsgTimestampMs(m));
         if (timestamps.length > 0 && now - Math.max(...timestamps) > 24 * 60 * 60 * 1000) {
           store.messages.delete(jid);
         }
@@ -420,7 +391,7 @@ async function startBot() {
       if (!targetKey?.id) return;
       if (processedDeletes.has(targetKey.id)) return;
 
-      // 1. Find original message FIRST before marking as processed
+      // Search original message FIRST before marking ID as processed
       const deletedMsg = await store.loadMessage(targetKey.remoteJid, targetKey.id);
       if (!deletedMsg) return;
 
@@ -432,7 +403,6 @@ async function startBot() {
       const from = deletedMsg.key.remoteJid || targetKey.remoteJid;
       const myJid = sock.user.id.split(':')[0] + '@s.whatsapp.net';
 
-      // Ignore bot's own self-chat alerts if deleted
       if (deletedMsg.key?.fromMe && from === myJid) return;
 
       let rawSender = deletedMsg.key.participant || targetKey.participant || deletedMsg.key.remoteJid;
@@ -680,7 +650,7 @@ async function startBot() {
   });
 
   sock.ev.on('group-participants.update', async (update) => {
-    try { await handler.handleGroupUpdate(sock, update); } catch(e){}
+    try { await handler.handleGroupUpdate(sock, update); } catch (e) {}
   });
 
   return sock;
@@ -692,15 +662,15 @@ cleanupPuppeteerCache();
 startBot();
 
 process.on('uncaughtException', (err) => {
-    if (err.code === 'ENOSPC' || err.message?.includes('no space left')) {
-        console.error('[⚠️] System: Storage full. Triggering emergency cleanup...');
-        require('./utils/cleanup').cleanupOldFiles();
-        return; 
-    }
+  if (err.code === 'ENOSPC' || err.message?.includes('no space left')) {
+    console.error('[⚠️] System: Storage full. Triggering emergency cleanup...');
+    require('./utils/cleanup').cleanupOldFiles();
+    return;
+  }
 });
 
 process.on('unhandledRejection', (err) => {
-    if (err.message && err.message.includes('rate-overlimit')) return;
+  if (err.message && err.message.includes('rate-overlimit')) return;
 });
 
 module.exports = { store };
