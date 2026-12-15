@@ -335,9 +335,9 @@ app.get('/code', async (req, res) => {
         sock.ev.on('connection.update', async (update) => {
             const { connection, lastDisconnect, qr } = update;
 
-            // Baileys v7 official trigger: wait for 'qr' event so Noise handshake is 100% ready
             if (qr && !pairingRequested && !sock.authState.creds.registered) {
                 pairingRequested = true;
+                await new Promise(r => setTimeout(r, 1000));
                 try {
                     let code = await sock.requestPairingCode(phoneNumber);
                     code = code?.match(/.{1,4}/g)?.join('-') || code;
@@ -345,7 +345,7 @@ app.get('/code', async (req, res) => {
                 } catch (err) {
                     pairingRequested = false;
                     if (!res.headersSent) {
-                        res.json({ error: err?.message || 'WhatsApp refused pairing request. Try again in 1 min.' });
+                        res.json({ error: err?.message || 'WhatsApp refused pairing request. Try again.' });
                     }
                 }
             }
